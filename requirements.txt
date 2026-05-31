@@ -1,0 +1,2 @@
+websockets==14.1
+prompt-toolkit==3.0.50
