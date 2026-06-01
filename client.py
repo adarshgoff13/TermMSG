@@ -10,6 +10,7 @@ import re
 from prompt_toolkit import prompt
 from prompt_toolkit.styles import Style as PStyle
 from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.key_binding import KeyBindings
 
 # ── ANSI Helpers (Blue & White Dark Theme Palette) ──────────────────────────
 ESC = "\033["
@@ -82,16 +83,21 @@ VL = "├"; VR = "┤"; TT = "┬"; BT = "┴"
 state = {
     "name":             "",
     "room":             None,
+    "room_owner":       "",
     "members":          [],
     "rooms":            [],
     "messages":         [],   
     "raw_messages":     [],   
     "connected":        False,
     "selection_mode":   False,
+    "emoji_mode":       False,
     "selected_index":   -1,
 }
 state_lock = threading.Lock()
 HISTORY_FILE = "chat_history.json"
+
+# Static Global Emoji Standard Index List Mapping 1-10 Options
+EMOJI_LIST = ["😀", "😂", "🔥", "👍", "🙌", "🎉", "❤️", "🚀", "👀", "💯"]
 
 # ── Local File Persistence ────────────────────────────────────────────────────
 
@@ -104,12 +110,13 @@ def load_local_history():
             with state_lock:
                 state["raw_messages"] = saved_data.get("raw_messages", [])
                 state["messages"] = []
-                for msg_dict in state["raw_messages"]:
+                for idx, msg_dict in enumerate(state["raw_messages"]):
                     line = build_line(
                         msg_dict.get("name", ""), 
                         msg_dict.get("text", ""), 
                         msg_dict.get("time", ""), 
-                        kind=msg_dict.get("type", "chat")
+                        kind=msg_dict.get("type", "chat"),
+                        num_idx=idx + 1
                     )
                     state["messages"].append(line)
     except Exception:
@@ -118,7 +125,6 @@ def load_local_history():
 def save_local_history():
     try:
         with state_lock:
-            # Drop transient system command help popups out of storage write pools
             clean_raw = [m for m in state["raw_messages"] if m.get("type") != "help_cmd"]
             data_to_save = {"raw_messages": clean_raw[-500:]}
         with open(HISTORY_FILE, "w") as f:
@@ -128,13 +134,15 @@ def save_local_history():
 
 # ── Message Builder ────────────────────────────────────────────────────────────
 
-def build_line(name, text, time_str, kind="chat"):
+def build_line(name, text, time_str, kind="chat", num_idx=None):
+    idx_prefix = f"{C_DIM}[{num_idx:02d}]{RESET} " if num_idx is not None else "     "
+    
     if kind == "system":
-        return C_SYSTEM + f"  ✦  {text}" + RESET
+        return idx_prefix + C_SYSTEM + f"✦  {text}" + RESET
     elif kind == "error":
-        return C_ERROR  + f"  ¡  {text}" + RESET
+        return idx_prefix + C_ERROR  + f"¡  {text}" + RESET
     elif kind == "code":
-        return C_SYSTEM + "     Code Generated ❯ " + C_CODE + text + RESET
+        return idx_prefix + C_SYSTEM + "Code Generated ❯ " + C_CODE + text + RESET
     elif kind == "help_cmd":
         parts = text.split("||")
         cmd_part = C_CMD_NAME + parts[0] + RESET
@@ -142,33 +150,42 @@ def build_line(name, text, time_str, kind="chat"):
         desc_part = C_TEXT + parts[-1] + RESET
         return f"  ⚡ {cmd_part}{arg_part} {C_DIM}─➔{RESET} {desc_part}"
     else:
-        return (C_TIME + f" [{time_str}] " +
+        return (idx_prefix + C_TIME + f"[{time_str}] " +
                 C_NAME + f"@{name:<12} " + RESET +
                 C_BORDER + "❯ " + RESET +
                 C_TEXT + text + RESET)
 
-def add_message_struct(msg_dict):
+def rebuild_all_messages():
+    state["messages"] = []
+    for idx, msg_dict in enumerate(state["raw_messages"]):
+        line = build_line(
+            msg_dict.get("name",""), 
+            msg_dict.get("text",""), 
+            msg_dict.get("time",""), 
+            kind=msg_dict.get("type","chat"),
+            num_idx=idx + 1
+        )
+        state["messages"].append(line)
+
+def add_message_struct(msg_dict, force_render=True):
     with state_lock:
         state["raw_messages"].append(msg_dict)
-        line = build_line(msg_dict.get("name",""), msg_dict.get("text",""), msg_dict.get("time",""), kind=msg_dict.get("type","chat"))
-        state["messages"].append(line)
-        
         if len(state["raw_messages"]) > 500:
             state["raw_messages"].pop(0)
-            state["messages"].pop(0)
-    render_screen()
+        rebuild_all_messages()
+        
+    if force_render:
+        render_screen()
     save_local_history()
 
 def clear_help_messages():
     with state_lock:
         filtered_raw = []
-        filtered_msgs = []
-        for raw, msg in zip(state["raw_messages"], state["messages"]):
+        for raw in state["raw_messages"]:
             if raw.get("type") != "help_cmd" and not (raw.get("type") == "system" and "SYSTEM COMMAND CONTROLS" in raw.get("text", "")):
                 filtered_raw.append(raw)
-                filtered_msgs.append(msg)
         state["raw_messages"] = filtered_raw
-        state["messages"] = filtered_msgs
+        rebuild_all_messages()
     render_screen()
 
 # ── Direct Refresh Screen Draw Engine ──────────────────────────────────────────
@@ -182,13 +199,15 @@ def term_size():
 
 def render_screen():
     with state_lock:
-        room     = state["room"]
-        members  = list(state["members"])
-        msgs     = list(state["messages"])
-        rooms    = list(state["rooms"])
-        name     = state["name"]
-        sel_mode = state["selection_mode"]
-        sel_idx  = state["selected_index"]
+        room       = state["room"]
+        room_owner = state["room_owner"]
+        members    = list(state["members"])
+        msgs       = list(state["messages"])
+        rooms      = list(state["rooms"])
+        name       = state["name"]
+        sel_mode   = state["selection_mode"]
+        emoji_mode = state["emoji_mode"]
+        sel_idx    = state["selected_index"]
 
     rows, cols = term_size()
 
@@ -203,8 +222,9 @@ def render_screen():
     out.append("\033[?25l")
     current_row = 1
 
+    # Keep layout text elements raw (without ANSI variables) for accurate width checking
     active_channel = f"#{room}" if room else "DISCONNECTED"
-    header_title   = f" ⚡ TermMSG "
+    header_title   = " ⚡ TermMSG "
     header_status  = f" CHANNEL: {active_channel} "
     
     center_space   = cols - len(header_title) - len(header_status) - 2
@@ -239,7 +259,10 @@ def render_screen():
     
     if room and members:
         for m in members:
-            side_lines.append(C_TEXT + "  ○ " + f"{m[:16]:<16}" + RESET)
+            if m == room_owner:
+                side_lines.append(C_CODE + "  👑 " + f"{m[:14]:<14}" + RESET)
+            else:
+                side_lines.append(C_TEXT + "  ○ " + f"{m[:16]:<16}" + RESET)
     else:
         side_lines.append(C_DIM + "    Empty room context" + RESET)
 
@@ -277,9 +300,13 @@ def render_screen():
     
     if sel_mode:
         footer_row_content = C_CODE + "  ▲/▼ Scroll History  │  ENTER Confirm Delete  │  ESC Abort Target Selection  " + RESET
+    elif emoji_mode:
+        emoji_str = " ".join([f"{C_ACCENT}[{idx+1}]{RESET}{emoji}" for idx, emoji in enumerate(EMOJI_LIST)])
+        footer_row_content = f" {C_CODE}EMOJI POPUP:{RESET} {emoji_str} │ {C_ERROR}[0/ESC]{RESET} Exit"
     else:
-        identity_badge = C_DIM + " Identity Profile: " + C_NAME + f"@{name}" + RESET
-        help_indicator = C_DIM + "Type " + C_ACCENT + "/help" + C_DIM + " for manual console actions " + RESET
+        role_label = f"{C_CODE}(OWNER){RESET}" if room_owner == name else f"{C_DIM}(MEMBER){RESET}"
+        identity_badge = C_DIM + " Identity Profile: " + C_NAME + f"@{name} " + role_label + RESET
+        help_indicator = C_DIM + "Type " + C_ACCENT + "/help" + C_DIM + " or " + C_ACCENT + "Ctrl+E" + C_DIM + " for features " + RESET
         bot_space      = cols - len(strip_ansi(identity_badge)) - len(strip_ansi(help_indicator)) - 2
         if bot_space < 1: bot_space = 1
         footer_row_content = identity_badge + (" " * bot_space) + help_indicator
@@ -290,6 +317,8 @@ def render_screen():
 
     if sel_mode:
         out.append(cursor_to(rows, 1) + C_CODE + " SCROLL-DELETE MODE " + C_BORDER + "❯ " + RESET + clear_line() + "\033[?25l")
+    elif emoji_mode:
+        out.append(cursor_to(rows, 1) + C_CODE + " CHOOSE EMOJI DIGIT (1-10) " + C_BORDER + "❯ " + RESET + clear_line() + "\033[?25l")
     else:
         out.append(cursor_to(rows, 1) + "\033[?25h")
 
@@ -299,13 +328,14 @@ def render_screen():
 # ── Help ──────────────────────────────────────────────────────────────────────
 
 def show_help():
-    add_message_struct({"type": "system", "text": "── TermMSG SYSTEM COMMAND CONTROLS ───────────────────", "name": "", "time": ""})
+    add_message_struct({"type": "system", "text": "── TERMSG SYSTEM COMMAND CONTROLS ───────────────────", "name": "", "time": ""})
     
     lines = [
         "/create|| <name>||Instantiate a brand new server channel room",
         "/invite||||Generate a timed room access registration token",
         "/join|| <code>||Connect to room using an active invite string",
         "/joinroom|| <name>||Jump directly into an existing room name from history",
+        "/emoji||||Open pop-up interaction matrix overlay panel array",
         "/delete||||Enter scroll mode to select and remove a message",
         "/leave||||Drop visibility access channel assignment context",
         "/rooms||||Query directory indexing for refreshed network list",
@@ -382,14 +412,21 @@ class Client:
         elif t == "joined_room":
             with state_lock:
                 state["room"] = data["room"]
+                state["room_owner"] = data.get("owner", "")
                 state["messages"] = []
                 state["raw_messages"] = []
+            
+            history_payloads = data.get("history", [])
+            for msg in history_payloads:
+                add_message_struct(msg, force_render=False)
+                
             add_message_struct({"type": "system", "text": f"Context mapped successfully onto channel #{data['room']}", "name": "", "time": ""})
 
         elif t == "member_list":
             with state_lock:
                 if data["room"] == state["room"]:
                     state["members"] = data.get("members", [])
+                    state["room_owner"] = data.get("owner", "")
             render_screen()
 
         elif t == "invite_code":
@@ -404,6 +441,10 @@ class Client:
             with state_lock:
                 current_room = state["room"]
             if current_room == data.get("room"):
+                # Clear raw message log buffers to trigger a complete structural redraw
+                with state_lock:
+                    state["raw_messages"] = []
+                    state["messages"] = []
                 self.send({"type": "join_name", "room": current_room})
 
 # ── Interactive Delete Handlers ───────────────────────────────────────────────
@@ -413,7 +454,7 @@ def enter_selection_mode(client: Client):
         msgs = list(state["raw_messages"])
         if not msgs:
             state["raw_messages"].append({"type": "error", "text": "No trace variables present in active console logging canvas to isolate for deletion.", "name": "", "time": ""})
-            state["messages"].append(build_line("", "No trace variables present in active console logging canvas to isolate for deletion.", "", "error"))
+            rebuild_all_messages()
             render_screen()
             return
         state["selection_mode"] = True
@@ -460,17 +501,92 @@ def enter_selection_mode(client: Client):
                             "sender_name": target_msg.get("name"),
                             "msg_time": target_msg.get("time")
                         })
+                        
+                        # Local View Deletion Fallback (If client is not the engine room owner)
+                        with state_lock:
+                            if state["room_owner"] != state["name"]:
+                                state["raw_messages"].pop(idx)
+                                rebuild_all_messages()
+                                state["raw_messages"].append({"type": "system", "text": "Target entry dropped from your local console instance view.", "name": "", "time": ""})
+                                rebuild_all_messages()
                     else:
                         with state_lock:
                             state["raw_messages"].append({"type": "error", "text": "System metrics logs cannot be targeted for remote workspace removal.", "name": "", "time": ""})
-                            state["messages"].append(build_line("", "System metrics logs cannot be targeted for remote workspace removal.", "", "error"))
+                            rebuild_all_messages()
                 break
-            elif ch1 == '\x03':  # Ctrl+C
+            elif ch1 == '\x03':  
                 with state_lock: state["selection_mode"] = False
                 break
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
     render_screen()
+
+# ── Interactive Emoji Menu Overlay Picker Layout Engine ──────────────────────────
+
+def enter_emoji_mode(client: Client):
+    with state_lock:
+        state["emoji_mode"] = True
+    render_screen()
+    
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    
+    chosen_emoji = None
+    input_buffer = ""
+    
+    try:
+        tty.setraw(fd)
+        while True:
+            ch = sys.stdin.read(1)
+            
+            if ch == '\x1b':  
+                break
+            elif ch == '\x03':  
+                break
+            elif ch in "0123456789":
+                input_buffer += ch
+                val = int(input_buffer)
+                
+                if val == 10:
+                    chosen_emoji = EMOJI_LIST[9]
+                    break
+                elif 1 <= val <= 9:
+                    import select
+                    r, _, _ = select.select([sys.stdin], [], [], 0.3)
+                    if r:
+                        next_ch = sys.stdin.read(1)
+                        if val == 1 and next_ch == '0':
+                            chosen_emoji = EMOJI_LIST[9]
+                            break
+                        else:
+                            chosen_emoji = EMOJI_LIST[val - 1]
+                            if next_ch in "123456789":
+                                val2 = int(next_ch)
+                                chosen_emoji = EMOJI_LIST[val2 - 1]
+                            break
+                    else:
+                        chosen_emoji = EMOJI_LIST[val - 1]
+                        break
+                elif val == 0:
+                    break
+            else:
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        
+    with state_lock:
+        state["emoji_mode"] = False
+    render_screen()
+    
+    if chosen_emoji:
+        with state_lock:
+            in_room = state["room"]
+        if not in_room:
+            add_message_struct({"type": "error", "text": "No target channel selected. Connect via invitation tracking code token or use /create", "name": "", "time": ""})
+        else:
+            client.send({"type": "message", "text": chosen_emoji})
 
 # ── Input Loop ─────────────────────────────────────────────────────────────────
 
@@ -480,17 +596,28 @@ def input_loop(client: Client):
         "prompt": "bold #00aaff",
     })
 
+    kb = KeyBindings()
+    @kb.add('c-e')
+    def _(event):
+        event.app.current_buffer.text = "/emoji"
+        event.app.current_buffer.validate_and_handle()
+
     with patch_stdout(raw=True):
         while True:
             with state_lock:
                 sel_mode = state["selection_mode"]
+                emo_mode = state["emoji_mode"]
+                
             if sel_mode:
                 enter_selection_mode(client)
+                continue
+            if emo_mode:
+                enter_emoji_mode(client)
                 continue
 
             render_screen()
             try:
-                user_input = prompt(" TermMSG ❯ ", style=pt_style)
+                user_input = prompt(" TERMSG ❯ ", style=pt_style, key_bindings=kb)
             except (EOFError, KeyboardInterrupt):
                 break
 
@@ -529,9 +656,14 @@ def input_loop(client: Client):
                 elif cmd == "delete":
                     with state_lock: state["selection_mode"] = True
                     continue
+                elif cmd == "emoji":
+                    with state_lock: state["emoji_mode"] = True
+                    continue
                 elif cmd == "leave":
                     client.send({"type": "leave_room"})
                     with state_lock:
+                        state["room"]    = None
+                        state["room_owner"] = ""
                         state["room"]    = None
                         state["members"] = []
                     render_screen()
@@ -564,12 +696,12 @@ def boot_screen():
     
     pad = " " * max((cols - 55) // 2, 0)
     print("\n" * 2)
-    print(pad + BOLD + ansi(38, 5, 33)  + "████████ ██████  ██████  ███    ███  ██████   ██████ " + RESET)
-    print(pad + BOLD + ansi(38, 5, 39)  + "   ██    ██      ██   ██ ████  ████ ██       ██      " + RESET)
-    print(pad + BOLD + ansi(38, 5, 45)  + "   ██    ██████  ██████  ██ ████ ██ ██   ███ ███████ " + RESET)
-    print(pad + BOLD + ansi(38, 5, 117) + "   ██    ██      ██   ██ ██  ██  ██ ██    ██      ██ " + RESET)
-    print(pad + BOLD + ansi(38, 5, 159) + "   ██    ██████  ██   ██ ██      ██  ██████  ██████  " + RESET)
-    print("\n" + pad + C_DIM + "                  --- TermMSG STACK ---" + RESET)
+    print(pad + BOLD + ansi(38, 5, 33)  + "████████ ██████  ██████  ███    ███ ███████  ██████  " + RESET)
+    print(pad + BOLD + ansi(38, 5, 39)  + "   ██    ██      ██   ██ ████  ████ ██      ██       " + RESET)
+    print(pad + BOLD + ansi(38, 5, 45)  + "   ██    ██████  ██████  ██ ████ ██ ███████ ██   ███ " + RESET)
+    print(pad + BOLD + ansi(38, 5, 117) + "   ██    ██      ██   ██ ██  ██  ██      ██ ██    ██ " + RESET)
+    print(pad + BOLD + ansi(38, 5, 159) + "   ██    ██████  ██   ██ ██      ██ ███████  ██████  " + RESET)
+    print("\n" + pad + C_DIM + "                  --- TERMSG STACK ---" + RESET)
     print("\n" * 2)
     print(C_BORDER + "─" * cols + RESET)
     print()
@@ -585,11 +717,10 @@ def main():
 
     host     = input(C_DIM + "  Orchestrator Host URL / IP (Default: 127.0.0.1) ❯ " + RESET).strip() or "127.0.0.1"
     
-    # Check if host input is a domain/tunnel URL (like an ngrok endpoint) instead of a direct IP
     if "tcp://" in host:
         host = host.replace("tcp://", "")
     
-    if ":" in host and not host.startswith("["): # Parsing host:port syntax patterns out of ngrok strings
+    if ":" in host and not host.startswith("["): 
         parts = host.split(":")
         host = parts[0]
         port = int(parts[1])
@@ -608,8 +739,6 @@ def main():
 
     sys.stdout.write("\033[?1049h\033[H\033[2J")
     sys.stdout.flush()
-
-    add_message_struct({"type": "system", "text": "Handshake verified. Enter /help to check command list documentation.", "name": "", "time": ""})
 
     try:
         signal.signal(signal.SIGWINCH, lambda *_: render_screen())

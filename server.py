@@ -7,10 +7,12 @@ import time
 class CoreEngine:
     def __init__(self, port=5555):
         self.port = port
-        self.clients = {}   # reader/writer combo mapping -> identity info
-        self.rooms = {}     # channel_name -> list of writers
-        self.invites = {}   # token -> channel mappings
-        self.CODE_TTL = 600 # 10 Minutes Token Expiration
+        self.clients = {}     # reader/writer combo mapping -> identity info
+        self.rooms = {}       # channel_name -> list of writers
+        self.room_owners = {} # channel_name -> creator name string
+        self.history = {}     # channel_name -> list of historical message dicts
+        self.invites = {}     # token -> channel mappings
+        self.CODE_TTL = 600   # 10 Minutes Token Expiration
 
     def generate_token(self):
         pool = string.ascii_uppercase + string.digits
@@ -45,7 +47,13 @@ class CoreEngine:
         for w, info in self.clients.items():
             if info["room"] == room:
                 members.append(info["name"])
-        await self.broadcast(room, {"type": "member_list", "room": room, "members": members})
+        owner_name = self.room_owners.get(room, "")
+        await self.broadcast(room, {
+            "type": "member_list", 
+            "room": room, 
+            "members": members,
+            "owner": owner_name
+        })
 
     async def broadcast_rooms(self):
         room_list = list(self.rooms.keys())
@@ -81,13 +89,16 @@ class CoreEngine:
 
         elif t == "create_room":
             room = packet.get("room", "").strip()[:20]
-            if not room:
+            info = self.clients.get(writer)
+            if not room or not info:
                 await self.emit_to_writer(writer, {"type": "error", "message": "Channel tag missing parameters."})
                 return
             if room in self.rooms:
                 await self.emit_to_writer(writer, {"type": "error", "message": "Channel collision. Tag matches existing room."})
                 return
             self.rooms[room] = []
+            self.history[room] = []
+            self.room_owners[room] = info["name"] # Explicit owner assignment map tracing
             await self.switch_room(writer, room)
             await self.broadcast_rooms()
 
@@ -117,17 +128,39 @@ class CoreEngine:
         elif t == "message":
             info = self.clients.get(writer)
             if info and info["room"]:
-                await self.broadcast(info["room"], {
+                msg_payload = {
                     "type": "message", "name": info["name"], "text": packet.get("text", ""), "time": now_str
-                })
+                }
+                if info["room"] in self.history:
+                    self.history[info["room"]].append(msg_payload)
+                    if len(self.history[info["room"]]) > 50:
+                        self.history[info["room"]].pop(0)
+                await self.broadcast(info["room"], msg_payload)
 
         elif t == "delete_message":
             info = self.clients.get(writer)
             if info and info["room"]:
-                await self.broadcast(info["room"], {
-                    "type": "system", "text": f"Message trace structural purge request executed by @{info['name']}"
-                })
-                await self.broadcast(info["room"], {"type": "refresh_history", "room": info["room"]})
+                owner_name = self.room_owners.get(info["room"], "")
+                
+                # Check for administrative execution privileges
+                if info["name"] == owner_name:
+                    if info["room"] in self.history:
+                        self.history[info["room"]] = [
+                            m for m in self.history[info["room"]] 
+                            if not (m.get("text") == packet.get("text") and 
+                                    m.get("name") == packet.get("sender_name") and 
+                                    m.get("time") == packet.get("msg_time"))
+                        ]
+                    
+                    await self.broadcast(info["room"], {
+                        "type": "system", "text": f"Global message purge executed by Owner @{info['name']}."
+                    })
+                    await self.broadcast(info["room"], {"type": "refresh_history", "room": info["room"]})
+                else:
+                    # Client lacks owner authorization: send notice to local terminal context only
+                    await self.emit_to_writer(writer, {
+                        "type": "system", "text": "Notice: You are not room owner. Message dropped from local instance view only."
+                    })
 
         elif t == "leave_room":
             await self.leave_current_room(writer)
@@ -144,9 +177,23 @@ class CoreEngine:
     async def switch_room(self, writer, target_room):
         await self.leave_current_room(writer)
         self.clients[writer]["room"] = target_room
+        
+        if target_room not in self.rooms:
+            self.rooms[target_room] = []
+        if target_room not in self.history:
+            self.history[target_room] = []
+            
         self.rooms[target_room].append(writer)
+        owner_name = self.room_owners.get(target_room, "")
 
-        await self.emit_to_writer(writer, {"type": "joined_room", "room": target_room})
+        # Sync operational data payload down to user socket connection
+        await self.emit_to_writer(writer, {
+            "type": "joined_room", 
+            "room": target_room, 
+            "owner": owner_name,
+            "history": self.history[target_room]
+        })
+        
         await self.broadcast(target_room, {
             "type": "system", "text": f"@{self.clients[writer]['name']} established interface linkage."
         }, exclude_writer=writer)
@@ -162,6 +209,10 @@ class CoreEngine:
             self.rooms[old_room].remove(writer)
             if not self.rooms[old_room]:
                 del self.rooms[old_room]
+                if old_room in self.history:
+                    del self.history[old_room]
+                if old_room in self.room_owners:
+                    del self.room_owners[old_room]
                 await self.broadcast_rooms()
             else:
                 await self.broadcast(old_room, {"type": "system", "text": f"@{info['name']} detached linkage sync."})
