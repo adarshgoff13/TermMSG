@@ -6,6 +6,7 @@ import os
 import signal
 import time
 import re
+import base64
 
 from prompt_toolkit import prompt
 from prompt_toolkit.styles import Style as PStyle
@@ -41,8 +42,8 @@ C_CMD_ARG     = ansi(38, 5, 153)       # Soft Light Ice-Blue Argument Identifier
 
 def cursor_to(row, col): return f"\033[{row};{col}H" 
 def clear_line():   return "\033[K" 
-def hide_cursor():  sys.stdout.write("\033[?25l\n"); sys.stdout.flush()
-def show_cursor():  sys.stdout.write("\033[?25h\n"); sys.stdout.flush()
+def hide_cursor():  sys.stdout.write("\033[?25l"); sys.stdout.flush()
+def show_cursor():  sys.stdout.write("\033[?25h"); sys.stdout.flush()
 
 def strip_ansi(s):
     return re.sub(r'\033\[[^m]*m', '', s)
@@ -222,7 +223,6 @@ def render_screen():
     out.append("\033[?25l")
     current_row = 1
 
-    # Keep layout text elements raw (without ANSI variables) for accurate width checking
     active_channel = f"#{room}" if room else "DISCONNECTED"
     header_title   = " ⚡ TermMSG "
     header_status  = f" CHANNEL: {active_channel} "
@@ -335,6 +335,7 @@ def show_help():
         "/invite||||Generate a timed room access registration token",
         "/join|| <code>||Connect to room using an active invite string",
         "/joinroom|| <name>||Jump directly into an existing room name from history",
+        "/share|| <path>||Share an image or video file with the channel",
         "/emoji||||Open pop-up interaction matrix overlay panel array",
         "/delete||||Enter scroll mode to select and remove a message",
         "/leave||||Drop visibility access channel assignment context",
@@ -437,11 +438,39 @@ class Client:
         elif t == "message" or t == "system" or t == "error":
             add_message_struct(data)
 
+        elif t == "file_share":
+            filename = data.get("filename", "file")
+            file_data = data.get("file_data", "")
+            sender = data.get("name", "System")
+            msg_time = data.get("time", "")
+            
+            def save_file_worker():
+                try:
+                    os.makedirs("shared_files", exist_ok=True)
+                    target_path = os.path.join("shared_files", filename)
+                    
+                    if os.path.exists(target_path):
+                        base, ext = os.path.splitext(filename)
+                        target_path = os.path.join("shared_files", f"{base}_{int(time.time())}{ext}")
+                        
+                    with open(target_path, "wb") as f:
+                        f.write(base64.b64decode(file_data.encode("utf-8")))
+                    
+                    add_message_struct({
+                        "type": "system",
+                        "text": f"📥 Received media file from @{sender} -> Saved to '{target_path}'",
+                        "name": sender,
+                        "time": msg_time
+                    })
+                except Exception as e:
+                    add_message_struct({"type": "error", "text": f"Failed to save incoming file payload: {e}", "name": "", "time": ""})
+                    
+            threading.Thread(target=save_file_worker, daemon=True).start()
+
         elif t == "refresh_history":
             with state_lock:
                 current_room = state["room"]
             if current_room == data.get("room"):
-                # Clear raw message log buffers to trigger a complete structural redraw
                 with state_lock:
                     state["raw_messages"] = []
                     state["messages"] = []
@@ -502,7 +531,6 @@ def enter_selection_mode(client: Client):
                             "msg_time": target_msg.get("time")
                         })
                         
-                        # Local View Deletion Fallback (If client is not the engine room owner)
                         with state_lock:
                             if state["room_owner"] != state["name"]:
                                 state["raw_messages"].pop(idx)
@@ -653,6 +681,33 @@ def input_loop(client: Client):
                         add_message_struct({"type": "error", "text": "Syntax checking validation error. Correct usage: /joinroom <name>", "name": "", "time": ""})
                     else:
                         client.send({"type": "join_name", "room": arg})
+                elif cmd == "share":
+                    if not arg:
+                        add_message_struct({"type": "error", "text": "Syntax checking validation error. Correct usage: /share <file_path>", "name": "", "time": ""})
+                    elif not os.path.exists(arg):
+                        add_message_struct({"type": "error", "text": f"File tracking lookup failure. Path does not exist: {arg}", "name": "", "time": ""})
+                    else:
+                        with state_lock:
+                            active_room = state["room"]
+                        if not active_room:
+                            add_message_struct({"type": "error", "text": "No channel context active. File share aborted.", "name": "", "time": ""})
+                        else:
+                            def file_upload_worker(path, room_target):
+                                try:
+                                    filename = os.path.basename(path)
+                                    add_message_struct({"type": "system", "text": f"Reading and processing stream payload: {filename}...", "name": "", "time": ""})
+                                    with open(path, "rb") as f:
+                                        encoded_string = base64.b64encode(f.read()).decode("utf-8")
+                                    client.send({
+                                        "type": "file_share",
+                                        "room": room_target,
+                                        "filename": filename,
+                                        "file_data": encoded_string
+                                    })
+                                except Exception as e:
+                                    add_message_struct({"type": "error", "text": f"File IO transmission pipeline failure: {e}", "name": "", "time": ""})
+                                    
+                            threading.Thread(target=file_upload_worker, args=(arg, active_room), daemon=True).start()
                 elif cmd == "delete":
                     with state_lock: state["selection_mode"] = True
                     continue
@@ -664,7 +719,6 @@ def input_loop(client: Client):
                     with state_lock:
                         state["room"]    = None
                         state["room_owner"] = ""
-                        state["room"]    = None
                         state["members"] = []
                     render_screen()
                 elif cmd == "rooms":

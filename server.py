@@ -137,6 +137,31 @@ class CoreEngine:
                         self.history[info["room"]].pop(0)
                 await self.broadcast(info["room"], msg_payload)
 
+        elif t == "file_share":
+            info = self.clients.get(writer)
+            if info and info["room"]:
+                share_payload = {
+                    "type": "file_share",
+                    "name": info["name"],
+                    "filename": packet.get("filename", "unknown_file"),
+                    "file_data": packet.get("file_data", ""),
+                    "time": now_str
+                }
+                # Broadcast the actual file data to everyone connected
+                await self.broadcast(info["room"], share_payload)
+                
+                # Append a lightweight text note to the history instead of storing massive Base64 strings
+                history_msg = {
+                    "type": "system",
+                    "name": "System",
+                    "text": f"@{info['name']} shared a file: {share_payload['filename']}",
+                    "time": now_str
+                }
+                if info["room"] in self.history:
+                    self.history[info["room"]].append(history_msg)
+                    if len(self.history[info["room"]]) > 50:
+                        self.history[info["room"]].pop(0)
+
         elif t == "delete_message":
             info = self.clients.get(writer)
             if info and info["room"]:
