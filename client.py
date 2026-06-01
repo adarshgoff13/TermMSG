@@ -7,6 +7,7 @@ import signal
 import time
 import re
 import base64
+import pathlib
 
 from prompt_toolkit import prompt
 from prompt_toolkit.styles import Style as PStyle
@@ -24,24 +25,24 @@ BOLD          = ansi(1)
 DIM_S         = ansi(2)
 ITALIC        = ansi(3)
 
-# White and Blue Palette Profiles
-C_TEXT        = ansi(38, 5, 255)  # Clean Pure White
-C_NAME        = BOLD + ansi(38, 5, 159) # Crisp Light Cyan Blue
-C_TIME        = ansi(38, 5, 74)   # Soft Sky Blue Timestamps
-C_SYSTEM      = ansi(38, 5, 117) + ITALIC # Muted Blue Information
-C_ACCENT      = BOLD + ansi(38, 5, 39) # High-Contrast Electric Blue Accent
-C_DIM         = ansi(38, 5, 244)  # Muted Mid-Grey Text Labels
-C_BORDER      = ansi(38, 5, 27)   # Deep Royal Blue Wireframe Framing
-C_CODE        = BOLD + ansi(38, 5, 51) # Neon Cyan String Highlight
-C_ERROR       = BOLD + ansi(38, 5, 197) # Vibrant Crimson Alert
-BG_SELECT     = ansi(48, 5, 27) + BOLD + ansi(38, 5, 255) # Highlight Row Block
+C_TEXT        = ansi(38, 5, 255)
+C_NAME        = BOLD + ansi(38, 5, 159)
+C_TIME        = ansi(38, 5, 74)
+C_SYSTEM      = ansi(38, 5, 117) + ITALIC
+C_ACCENT      = BOLD + ansi(38, 5, 39)
+C_DIM         = ansi(38, 5, 244)
+C_BORDER      = ansi(38, 5, 27)
+C_CODE        = BOLD + ansi(38, 5, 51)
+C_ERROR       = BOLD + ansi(38, 5, 197)
+BG_SELECT     = ansi(48, 5, 27) + BOLD + ansi(38, 5, 255)
+C_PROGRESS    = BOLD + ansi(38, 5, 82)   # Green for progress bar fill
+C_PROG_BG     = ansi(38, 5, 238)         # Dark grey for progress bar empty
 
-# Dynamic Command Logging Highlight Tokens
-C_CMD_NAME    = BOLD + ansi(38, 5, 81) # Cyan-Blue Command Token
-C_CMD_ARG     = ansi(38, 5, 153)       # Soft Light Ice-Blue Argument Identifier
+C_CMD_NAME    = BOLD + ansi(38, 5, 81)
+C_CMD_ARG     = ansi(38, 5, 153)
 
-def cursor_to(row, col): return f"\033[{row};{col}H" 
-def clear_line():   return "\033[K" 
+def cursor_to(row, col): return f"\033[{row};{col}H"
+def clear_line():   return "\033[K"
 def hide_cursor():  sys.stdout.write("\033[?25l"); sys.stdout.flush()
 def show_cursor():  sys.stdout.write("\033[?25h"); sys.stdout.flush()
 
@@ -59,7 +60,6 @@ def trunc_visible(s, width):
     result = ""
     visible_count = 0
     idx = 0
-    
     while idx < len(s):
         match = ansi_pattern.match(s, idx)
         if match:
@@ -71,12 +71,10 @@ def trunc_visible(s, width):
             result += s[idx]
             visible_count += 1
             idx += 1
-            
     return result + RESET
 
 # ── Box Framing Elements ───────────────────────────────────────────────────────
-H  = "─"
-V  = "│"
+H  = "─"; V  = "│"
 TL = "┌"; TR = "┐"; BL = "└"; BR = "┘"
 VL = "├"; VR = "┤"; TT = "┬"; BT = "┴"
 
@@ -87,18 +85,109 @@ state = {
     "room_owner":       "",
     "members":          [],
     "rooms":            [],
-    "messages":         [],   
-    "raw_messages":     [],   
+    "messages":         [],
+    "raw_messages":     [],
     "connected":        False,
     "selection_mode":   False,
     "emoji_mode":       False,
     "selected_index":   -1,
+    "upload_progress":  -1,   # -1 = hidden, 0-100 = percent
+    "upload_filename":  "",
 }
 state_lock = threading.Lock()
 HISTORY_FILE = "chat_history.json"
 
-# Static Global Emoji Standard Index List Mapping 1-10 Options
 EMOJI_LIST = ["😀", "😂", "🔥", "👍", "🙌", "🎉", "❤️", "🚀", "👀", "💯"]
+
+# ── Downloads Directory Helper ────────────────────────────────────────────────
+
+def get_downloads_dir():
+    """Return the OS Downloads folder, creating it if needed."""
+    downloads = pathlib.Path.home() / "Downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    return downloads
+
+# ── File Picker (tkinter) ─────────────────────────────────────────────────────
+
+def _tkinter_available():
+    """Check if tkinter can actually open a window (needs a display)."""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+        root.destroy()
+        return True
+    except Exception:
+        return False
+
+def open_file_picker():
+    """
+    Opens a native file dialog if a display is available.
+    Falls back to a terminal path prompt if tkinter/display is missing.
+    Returns the chosen path string, or None if cancelled.
+    """
+    if _tkinter_available():
+        result = {"path": None}
+
+        def _run():
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+                chosen = filedialog.askopenfilename(
+                    title="Select a file to share",
+                    filetypes=[
+                        ("Images",  "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
+                        ("Videos",  "*.mp4 *.mov *.avi *.mkv *.webm"),
+                        ("All files", "*.*"),
+                    ],
+                )
+                root.destroy()
+                result["path"] = chosen or None
+            except Exception:
+                result["path"] = None
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(timeout=60)
+        return result["path"]
+    else:
+        # No display available — ask for the path directly in the terminal
+        return _terminal_path_prompt()
+
+def _terminal_path_prompt():
+    """
+    Fallback: temporarily drop out of the TUI and let the user type a file path.
+    Returns the path string or None if left blank.
+    """
+    # Pause TUI rendering, drop to normal terminal line
+    sys.stdout.write("\033[?1049l")   # leave alternate screen
+    sys.stdout.flush()
+    try:
+        sys.stdout.write(
+            C_DIM + "\n  No GUI display detected. Enter file path manually.\n" +
+            C_ACCENT + "  Path ❯ " + RESET
+        )
+        sys.stdout.flush()
+        path = sys.stdin.readline().strip()
+    except (EOFError, KeyboardInterrupt):
+        path = ""
+    finally:
+        sys.stdout.write("\033[?1049h\033[H\033[2J")  # re-enter alternate screen
+        sys.stdout.flush()
+        render_screen()
+    return path if path else None
+
+# ── Progress Bar Renderer ─────────────────────────────────────────────────────
+
+def render_progress_bar(percent, width=40):
+    """Return an inline ANSI progress bar string."""
+    filled = int(width * percent / 100)
+    empty  = width - filled
+    bar    = C_PROGRESS + "█" * filled + C_PROG_BG + "░" * empty + RESET
+    label  = C_CODE + f" {percent:3d}%" + RESET
+    return bar + label
 
 # ── Local File Persistence ────────────────────────────────────────────────────
 
@@ -113,9 +202,9 @@ def load_local_history():
                 state["messages"] = []
                 for idx, msg_dict in enumerate(state["raw_messages"]):
                     line = build_line(
-                        msg_dict.get("name", ""), 
-                        msg_dict.get("text", ""), 
-                        msg_dict.get("time", ""), 
+                        msg_dict.get("name", ""),
+                        msg_dict.get("text", ""),
+                        msg_dict.get("time", ""),
                         kind=msg_dict.get("type", "chat"),
                         num_idx=idx + 1
                     )
@@ -137,7 +226,6 @@ def save_local_history():
 
 def build_line(name, text, time_str, kind="chat", num_idx=None):
     idx_prefix = f"{C_DIM}[{num_idx:02d}]{RESET} " if num_idx is not None else "     "
-    
     if kind == "system":
         return idx_prefix + C_SYSTEM + f"✦  {text}" + RESET
     elif kind == "error":
@@ -146,9 +234,9 @@ def build_line(name, text, time_str, kind="chat", num_idx=None):
         return idx_prefix + C_SYSTEM + "Code Generated ❯ " + C_CODE + text + RESET
     elif kind == "help_cmd":
         parts = text.split("||")
-        cmd_part = C_CMD_NAME + parts[0] + RESET
-        arg_part = C_CMD_ARG + parts[1] + RESET if len(parts) > 2 else ""
-        desc_part = C_TEXT + parts[-1] + RESET
+        cmd_part  = C_CMD_NAME + parts[0] + RESET
+        arg_part  = C_CMD_ARG  + parts[1] + RESET if len(parts) > 2 else ""
+        desc_part = C_TEXT     + parts[-1] + RESET
         return f"  ⚡ {cmd_part}{arg_part} {C_DIM}─➔{RESET} {desc_part}"
     else:
         return (idx_prefix + C_TIME + f"[{time_str}] " +
@@ -160,10 +248,10 @@ def rebuild_all_messages():
     state["messages"] = []
     for idx, msg_dict in enumerate(state["raw_messages"]):
         line = build_line(
-            msg_dict.get("name",""), 
-            msg_dict.get("text",""), 
-            msg_dict.get("time",""), 
-            kind=msg_dict.get("type","chat"),
+            msg_dict.get("name", ""),
+            msg_dict.get("text", ""),
+            msg_dict.get("time", ""),
+            kind=msg_dict.get("type", "chat"),
             num_idx=idx + 1
         )
         state["messages"].append(line)
@@ -174,7 +262,6 @@ def add_message_struct(msg_dict, force_render=True):
         if len(state["raw_messages"]) > 500:
             state["raw_messages"].pop(0)
         rebuild_all_messages()
-        
     if force_render:
         render_screen()
     save_local_history()
@@ -183,13 +270,15 @@ def clear_help_messages():
     with state_lock:
         filtered_raw = []
         for raw in state["raw_messages"]:
-            if raw.get("type") != "help_cmd" and not (raw.get("type") == "system" and "SYSTEM COMMAND CONTROLS" in raw.get("text", "")):
+            if raw.get("type") != "help_cmd" and not (
+                raw.get("type") == "system" and "SYSTEM COMMAND CONTROLS" in raw.get("text", "")
+            ):
                 filtered_raw.append(raw)
         state["raw_messages"] = filtered_raw
         rebuild_all_messages()
     render_screen()
 
-# ── Direct Refresh Screen Draw Engine ──────────────────────────────────────────
+# ── Screen Renderer ────────────────────────────────────────────────────────────
 
 def term_size():
     try:
@@ -200,125 +289,198 @@ def term_size():
 
 def render_screen():
     with state_lock:
-        room       = state["room"]
-        room_owner = state["room_owner"]
-        members    = list(state["members"])
-        msgs       = list(state["messages"])
-        rooms      = list(state["rooms"])
-        name       = state["name"]
-        sel_mode   = state["selection_mode"]
-        emoji_mode = state["emoji_mode"]
-        sel_idx    = state["selected_index"]
+        room            = state["room"]
+        room_owner      = state["room_owner"]
+        members         = list(state["members"])
+        msgs            = list(state["messages"])
+        rooms           = list(state["rooms"])
+        name            = state["name"]
+        sel_mode        = state["selection_mode"]
+        emoji_mode      = state["emoji_mode"]
+        sel_idx         = state["selected_index"]
+        upload_pct      = state["upload_progress"]
+        upload_fname    = state["upload_filename"]
 
     rows, cols = term_size()
 
-    UI_ROWS  = max(10, rows - 1)
-    SIDE_W   = 24
-    CHAT_W   = max(10, cols - SIDE_W - 3)
-    HEADER_H = 3
-    FOOTER_H = 3
-    BODY_H   = max(2, UI_ROWS - HEADER_H - FOOTER_H)
+    # ── Adaptive layout thresholds ────────────────────────────────────────────
+    # cols < 60  → hide sidebar entirely, chat takes full width
+    # cols 60-80 → shrink sidebar to 18
+    # cols > 80  → full sidebar at 24
+    MIN_COLS = 20
+    MIN_ROWS = 8
+    cols = max(cols, MIN_COLS)
+    rows = max(rows, MIN_ROWS)
+
+    if cols < 60:
+        SHOW_SIDE = False
+        SIDE_W    = 0
+        CHAT_W    = max(4, cols - 2)
+    elif cols < 80:
+        SHOW_SIDE = True
+        SIDE_W    = 18
+        CHAT_W    = max(4, cols - SIDE_W - 3)
+    else:
+        SHOW_SIDE = True
+        SIDE_W    = 24
+        CHAT_W    = max(4, cols - SIDE_W - 3)
+
+    # Fixed rows consumed outside the chat body:
+    #   1: top border  2: title bar  3: sub-separator
+    #   +1: separator above footer  +1: footer line  +1: bottom border
+    #   +1: prompt line (lives on last terminal row, outside the box)
+    FIXED_H = 7
+    PROG_H  = 3 if (upload_pct >= 0 and rows > MIN_ROWS + 4) else 0
+    BODY_H  = max(1, rows - FIXED_H - PROG_H)
+
+    inner_w = cols - 2   # width between outer left/right borders
 
     out = []
     out.append("\033[?25l")
     current_row = 1
 
-    active_channel = f"#{room}" if room else "DISCONNECTED"
+    # ── Header ────────────────────────────────────────────────────────────────
+    active_channel = f"#{room}" if room else "NO CHANNEL"
     header_title   = " ⚡ TermMSG "
-    header_status  = f" CHANNEL: {active_channel} "
-    
-    center_space   = cols - len(header_title) - len(header_status) - 2
-    if center_space < 1: center_space = 1
-    
-    top_bar_content = C_NAME + header_title + C_BORDER + ("─" * center_space) + C_ACCENT + header_status + RESET
-    
-    out.append(cursor_to(current_row, 1) + C_BORDER + TL + H * (cols - 2) + TR + RESET + clear_line())
+    header_status  = f" {active_channel} "
+
+    # Truncate status if too narrow
+    max_status_w  = max(0, inner_w - len(header_title) - 2)
+    header_status = header_status[:max_status_w] if len(header_status) > max_status_w else header_status
+    center_space  = max(0, inner_w - len(header_title) - len(header_status))
+    top_bar_content = C_NAME + header_title + C_BORDER + (H * center_space) + C_ACCENT + header_status + RESET
+
+    out.append(cursor_to(current_row, 1) + C_BORDER + TL + H * inner_w + TR + RESET + clear_line())
     current_row += 1
-    out.append(cursor_to(current_row, 1) + C_BORDER + V + RESET + pad_to(top_bar_content, cols - 2) + C_BORDER + V + RESET + clear_line())
-    current_row += 1
-    out.append(cursor_to(current_row, 1) + C_BORDER + VL + H * CHAT_W + TT + H * SIDE_W + VR + RESET + clear_line())
+    out.append(cursor_to(current_row, 1) + C_BORDER + V + RESET + pad_to(top_bar_content, inner_w) + C_BORDER + V + RESET + clear_line())
     current_row += 1
 
-    # ── Sidebar Columns ───────────────────────────────────────────────────────
+    # Sub-header separator — with or without sidebar divider
+    if SHOW_SIDE:
+        out.append(cursor_to(current_row, 1) + C_BORDER + VL + H * CHAT_W + TT + H * SIDE_W + VR + RESET + clear_line())
+    else:
+        out.append(cursor_to(current_row, 1) + C_BORDER + VL + H * inner_w + VR + RESET + clear_line())
+    current_row += 1
+
+    # ── Sidebar lines (only built when visible) ───────────────────────────────
     side_lines = []
-    side_lines.append(C_ACCENT + "  SERVERS" + RESET)
-    side_lines.append(C_BORDER + "  " + "╌" * (SIDE_W - 4) + RESET)
-    
-    if rooms:
-        for r in rooms:
-            if r == room:
-                side_lines.append(C_NAME + "  ● #" + f"{r:<16}" + RESET)
-            else:
-                side_lines.append(C_DIM + "    #" + f"{r:<16}" + RESET)
-    else:
-        side_lines.append(C_DIM + "    No channels active" + RESET)
-
-    side_lines.append("")  
-    side_lines.append(C_ACCENT + f"  MEMBERS ({len(members)})" + RESET)
-    side_lines.append(C_BORDER + "  " + "╌" * (SIDE_W - 4) + RESET)
-    
-    if room and members:
-        for m in members:
-            if m == room_owner:
-                side_lines.append(C_CODE + "  👑 " + f"{m[:14]:<14}" + RESET)
-            else:
-                side_lines.append(C_TEXT + "  ○ " + f"{m[:16]:<16}" + RESET)
-    else:
-        side_lines.append(C_DIM + "    Empty room context" + RESET)
-
-    while len(side_lines) < BODY_H:
+    if SHOW_SIDE:
+        usable_side = max(2, SIDE_W - 2)
+        side_lines.append(C_ACCENT + " SERVERS" + RESET)
+        side_lines.append(C_BORDER + " " + "╌" * (usable_side - 1) + RESET)
+        if rooms:
+            for r in rooms:
+                label = f"#{r}"[:usable_side - 2]
+                if r == room:
+                    side_lines.append(C_NAME + " ●" + f"{label:<{usable_side - 2}}" + RESET)
+                else:
+                    side_lines.append(C_DIM + "  " + f"{label:<{usable_side - 2}}" + RESET)
+        else:
+            side_lines.append(C_DIM + " —" + RESET)
         side_lines.append("")
+        side_lines.append(C_ACCENT + f" MEMBERS({len(members)})" + RESET)
+        side_lines.append(C_BORDER + " " + "╌" * (usable_side - 1) + RESET)
+        if room and members:
+            for m in members:
+                m_label = m[:usable_side - 3]
+                if m == room_owner:
+                    side_lines.append(C_CODE + " 👑 " + f"{m_label}" + RESET)
+                else:
+                    side_lines.append(C_TEXT + " ○ " + f"{m_label}" + RESET)
+        else:
+            side_lines.append(C_DIM + " —" + RESET)
+        while len(side_lines) < BODY_H:
+            side_lines.append("")
 
-    # ── Left Chat Area ────────────────────────────────────────────────────────
-    visible_count = BODY_H
-    visible_msgs  = msgs[-visible_count:] if len(msgs) >= visible_count else msgs
-    chat_lines    = [""] * (visible_count - len(visible_msgs)) + visible_msgs
-
-    slice_start_idx = max(0, len(msgs) - visible_count)
+    # ── Chat area ─────────────────────────────────────────────────────────────
+    visible_msgs    = msgs[-BODY_H:] if len(msgs) >= BODY_H else msgs
+    chat_lines      = [""] * (BODY_H - len(visible_msgs)) + visible_msgs
+    slice_start_idx = max(0, len(msgs) - BODY_H)
 
     for i in range(BODY_H):
-        chat_raw  = chat_lines[i] if i < len(chat_lines) else ""
-        side_raw  = side_lines[i] if i < len(side_lines) else ""
+        chat_raw = chat_lines[i] if i < len(chat_lines) else ""
+        side_raw = side_lines[i] if SHOW_SIDE and i < len(side_lines) else ""
 
-        slot_index = i - (visible_count - len(visible_msgs))
+        slot_index = i - (BODY_H - len(visible_msgs))
         if sel_mode and slot_index >= 0:
             global_msg_idx = slice_start_idx + slot_index
             if global_msg_idx == sel_idx:
-                chat_raw = BG_SELECT + "  ➔  " + strip_ansi(chat_raw) + RESET
+                chat_raw = BG_SELECT + " ➔ " + strip_ansi(chat_raw) + RESET
 
         chat_part = trunc_visible(" " + chat_raw, CHAT_W)
         chat_part = pad_to(chat_part, CHAT_W)
-        side_part = trunc_visible(" " + side_raw, SIDE_W)
-        side_part = pad_to(side_part, SIDE_W)
 
-        out.append(cursor_to(current_row, 1) + C_BORDER + V + RESET + chat_part + C_BORDER + V + RESET + side_part + C_BORDER + V + RESET + clear_line())
+        if SHOW_SIDE:
+            side_part = trunc_visible(" " + side_raw, SIDE_W)
+            side_part = pad_to(side_part, SIDE_W)
+            out.append(cursor_to(current_row, 1) + C_BORDER + V + RESET + chat_part + C_BORDER + V + RESET + side_part + C_BORDER + V + RESET + clear_line())
+        else:
+            out.append(cursor_to(current_row, 1) + C_BORDER + V + RESET + chat_part + C_BORDER + V + RESET + clear_line())
         current_row += 1
 
-    # ── Lower Control Panels ──────────────────────────────────────────────────
-    out.append(cursor_to(current_row, 1) + C_BORDER + VL + H * CHAT_W + BT + H * SIDE_W + VR + RESET + clear_line())
-    current_row += 1
-    
-    if sel_mode:
-        footer_row_content = C_CODE + "  ▲/▼ Scroll History  │  ENTER Confirm Delete  │  ESC Abort Target Selection  " + RESET
-    elif emoji_mode:
-        emoji_str = " ".join([f"{C_ACCENT}[{idx+1}]{RESET}{emoji}" for idx, emoji in enumerate(EMOJI_LIST)])
-        footer_row_content = f" {C_CODE}EMOJI POPUP:{RESET} {emoji_str} │ {C_ERROR}[0/ESC]{RESET} Exit"
+    # ── Upload Progress Bar ───────────────────────────────────────────────────
+    if PROG_H > 0:
+        bar_width  = max(4, CHAT_W - 20)
+        bar_str    = render_progress_bar(upload_pct, width=bar_width)
+        fname_trunc = upload_fname[:max(0, CHAT_W - bar_width - 8)]
+        prog_line  = C_DIM + f" ↑ {fname_trunc} " + RESET + bar_str
+        prog_line  = pad_to(prog_line, CHAT_W)
+
+        if SHOW_SIDE:
+            sep_line = C_BORDER + VL + H * CHAT_W + BT + H * SIDE_W + VR + RESET
+            sep_line2 = C_BORDER + VL + H * CHAT_W + TT + H * SIDE_W + VR + RESET
+            prog_row  = C_BORDER + V + RESET + prog_line + C_BORDER + V + RESET + pad_to("", SIDE_W) + C_BORDER + V + RESET
+        else:
+            sep_line  = C_BORDER + VL + H * inner_w + VR + RESET
+            sep_line2 = C_BORDER + VL + H * inner_w + VR + RESET
+            prog_row  = C_BORDER + V + RESET + prog_line + C_BORDER + V + RESET
+
+        out.append(cursor_to(current_row, 1) + sep_line  + clear_line()); current_row += 1
+        out.append(cursor_to(current_row, 1) + prog_row  + clear_line()); current_row += 1
+        out.append(cursor_to(current_row, 1) + sep_line2 + clear_line()); current_row += 1
     else:
-        role_label = f"{C_CODE}(OWNER){RESET}" if room_owner == name else f"{C_DIM}(MEMBER){RESET}"
-        identity_badge = C_DIM + " Identity Profile: " + C_NAME + f"@{name} " + role_label + RESET
-        help_indicator = C_DIM + "Type " + C_ACCENT + "/help" + C_DIM + " or " + C_ACCENT + "Ctrl+E" + C_DIM + " for features " + RESET
-        bot_space      = cols - len(strip_ansi(identity_badge)) - len(strip_ansi(help_indicator)) - 2
-        if bot_space < 1: bot_space = 1
-        footer_row_content = identity_badge + (" " * bot_space) + help_indicator
+        if SHOW_SIDE:
+            out.append(cursor_to(current_row, 1) + C_BORDER + VL + H * CHAT_W + BT + H * SIDE_W + VR + RESET + clear_line())
+        else:
+            out.append(cursor_to(current_row, 1) + C_BORDER + VL + H * inner_w + VR + RESET + clear_line())
+        current_row += 1
 
-    out.append(cursor_to(current_row, 1) + C_BORDER + V + RESET + pad_to(footer_row_content, cols - 2) + C_BORDER + V + RESET + clear_line())
-    current_row += 1
-    out.append(cursor_to(current_row, 1) + C_BORDER + BL + H * (cols - 2) + BR + RESET + clear_line())
-
+    # ── Footer ────────────────────────────────────────────────────────────────
     if sel_mode:
-        out.append(cursor_to(rows, 1) + C_CODE + " SCROLL-DELETE MODE " + C_BORDER + "❯ " + RESET + clear_line() + "\033[?25l")
+        raw_footer = "  ▲/▼ Navigate  ENTER Delete  ESC Cancel"
     elif emoji_mode:
-        out.append(cursor_to(rows, 1) + C_CODE + " CHOOSE EMOJI DIGIT (1-10) " + C_BORDER + "❯ " + RESET + clear_line() + "\033[?25l")
+        # At small widths just show number hints, not full emoji row
+        if cols < 60:
+            raw_footer = " EMOJI: 1-9, 10, 0=exit"
+        else:
+            emoji_str  = " ".join([f"[{i+1}]{e}" for i, e in enumerate(EMOJI_LIST)])
+            raw_footer = f" {emoji_str}  [0]=exit"
+    else:
+        role_label = "(OWNER)" if room_owner == name else "(MEMBER)"
+        if cols < 50:
+            # Very narrow: just show name
+            raw_footer = f" @{name} {role_label}"
+        elif cols < 80:
+            # Medium: name + short hint
+            raw_footer = f" @{name} {role_label}  /help for commands"
+        else:
+            raw_footer = f" @{name} {role_label}    Type /help or Ctrl+E for features"
+
+    footer_content = trunc_visible(
+        (C_CODE if sel_mode else C_DIM) + raw_footer + RESET,
+        inner_w
+    )
+    footer_content = pad_to(footer_content, inner_w)
+
+    out.append(cursor_to(current_row, 1) + C_BORDER + V + RESET + footer_content + C_BORDER + V + RESET + clear_line())
+    current_row += 1
+    out.append(cursor_to(current_row, 1) + C_BORDER + BL + H * inner_w + BR + RESET + clear_line())
+
+    # Prompt line
+    if sel_mode:
+        out.append(cursor_to(rows, 1) + C_CODE + " SELECT-DELETE " + C_BORDER + "❯ " + RESET + clear_line() + "\033[?25l")
+    elif emoji_mode:
+        out.append(cursor_to(rows, 1) + C_CODE + " EMOJI (1-10) " + C_BORDER + "❯ " + RESET + clear_line() + "\033[?25l")
     else:
         out.append(cursor_to(rows, 1) + "\033[?25h")
 
@@ -329,13 +491,12 @@ def render_screen():
 
 def show_help():
     add_message_struct({"type": "system", "text": "── TERMSG SYSTEM COMMAND CONTROLS ───────────────────", "name": "", "time": ""})
-    
     lines = [
         "/create|| <name>||Instantiate a brand new server channel room",
         "/invite||||Generate a timed room access registration token",
         "/join|| <code>||Connect to room using an active invite string",
         "/joinroom|| <name>||Jump directly into an existing room name from history",
-        "/share|| <path>||Share an image or video file with the channel",
+        "/share|| [path]||Share a file — omit path to open a file picker dialog",
         "/emoji||||Open pop-up interaction matrix overlay panel array",
         "/delete||||Enter scroll mode to select and remove a message",
         "/leave||||Drop visibility access channel assignment context",
@@ -350,12 +511,12 @@ def show_help():
 
 class Client:
     def __init__(self, host, port, name):
-        self.host   = host
-        self.port   = port
-        self.name   = name
-        self.sock   = None
-        self.buf    = ""
-        self._stop  = False
+        self.host  = host
+        self.port  = port
+        self.name  = name
+        self.sock  = None
+        self.buf   = ""
+        self._stop = False
 
     def connect(self):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -412,21 +573,18 @@ class Client:
 
         elif t == "joined_room":
             with state_lock:
-                state["room"] = data["room"]
+                state["room"]       = data["room"]
                 state["room_owner"] = data.get("owner", "")
-                state["messages"] = []
+                state["messages"]   = []
                 state["raw_messages"] = []
-            
-            history_payloads = data.get("history", [])
-            for msg in history_payloads:
+            for msg in data.get("history", []):
                 add_message_struct(msg, force_render=False)
-                
             add_message_struct({"type": "system", "text": f"Context mapped successfully onto channel #{data['room']}", "name": "", "time": ""})
 
         elif t == "member_list":
             with state_lock:
                 if data["room"] == state["room"]:
-                    state["members"] = data.get("members", [])
+                    state["members"]    = data.get("members", [])
                     state["room_owner"] = data.get("owner", "")
             render_screen()
 
@@ -435,36 +593,37 @@ class Client:
             add_message_struct({"type": "system", "text": f"Temporary invitation token allocated for #{data['room']} (Valid {mins}m)", "name": "", "time": ""})
             add_message_struct({"type": "code", "text": data["code"], "name": "", "time": ""})
 
-        elif t == "message" or t == "system" or t == "error":
+        elif t in ("message", "system", "error"):
             add_message_struct(data)
 
         elif t == "file_share":
-            filename = data.get("filename", "file")
+            filename  = data.get("filename", "file")
             file_data = data.get("file_data", "")
-            sender = data.get("name", "System")
-            msg_time = data.get("time", "")
-            
+            sender    = data.get("name", "System")
+            msg_time  = data.get("time", "")
+
             def save_file_worker():
                 try:
-                    os.makedirs("shared_files", exist_ok=True)
-                    target_path = os.path.join("shared_files", filename)
-                    
-                    if os.path.exists(target_path):
+                    downloads = get_downloads_dir()
+                    target_path = downloads / filename
+
+                    # Avoid overwriting existing files
+                    if target_path.exists():
                         base, ext = os.path.splitext(filename)
-                        target_path = os.path.join("shared_files", f"{base}_{int(time.time())}{ext}")
-                        
+                        target_path = downloads / f"{base}_{int(time.time())}{ext}"
+
                     with open(target_path, "wb") as f:
                         f.write(base64.b64decode(file_data.encode("utf-8")))
-                    
+
                     add_message_struct({
                         "type": "system",
-                        "text": f"📥 Received media file from @{sender} -> Saved to '{target_path}'",
+                        "text": f"📥 @{sender} sent '{filename}' → saved to Downloads",
                         "name": sender,
                         "time": msg_time
                     })
                 except Exception as e:
-                    add_message_struct({"type": "error", "text": f"Failed to save incoming file payload: {e}", "name": "", "time": ""})
-                    
+                    add_message_struct({"type": "error", "text": f"Failed to save incoming file: {e}", "name": "", "time": ""})
+
             threading.Thread(target=save_file_worker, daemon=True).start()
 
         elif t == "refresh_history":
@@ -473,27 +632,90 @@ class Client:
             if current_room == data.get("room"):
                 with state_lock:
                     state["raw_messages"] = []
-                    state["messages"] = []
+                    state["messages"]     = []
                 self.send({"type": "join_name", "room": current_room})
 
-# ── Interactive Delete Handlers ───────────────────────────────────────────────
+# ── File Upload Worker (with progress bar) ────────────────────────────────────
+
+def do_file_upload(client: "Client", path: str, active_room: str):
+    """Reads, encodes and sends a file while updating the upload progress bar."""
+    try:
+        filename = os.path.basename(path)
+        file_size = os.path.getsize(path)
+
+        # Show progress bar at 0%
+        with state_lock:
+            state["upload_progress"] = 0
+            state["upload_filename"] = filename
+        render_screen()
+
+        # Read file in chunks so we can animate the bar
+        CHUNK = 256 * 1024  # 256 KB
+        raw_chunks = []
+        bytes_read = 0
+
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(CHUNK)
+                if not chunk:
+                    break
+                raw_chunks.append(chunk)
+                bytes_read += len(chunk)
+                pct = min(99, int(bytes_read / max(file_size, 1) * 80))  # 0–80 for reading
+                with state_lock:
+                    state["upload_progress"] = pct
+                render_screen()
+                time.sleep(0.01)  # tiny delay so bar is visible
+
+        # Encode
+        with state_lock:
+            state["upload_progress"] = 85
+        render_screen()
+        encoded = base64.b64encode(b"".join(raw_chunks)).decode("utf-8")
+
+        with state_lock:
+            state["upload_progress"] = 95
+        render_screen()
+
+        # Send
+        client.send({
+            "type":      "file_share",
+            "room":      active_room,
+            "filename":  filename,
+            "file_data": encoded
+        })
+
+        with state_lock:
+            state["upload_progress"] = 100
+        render_screen()
+        time.sleep(0.4)  # brief moment to show 100%
+
+    except Exception as e:
+        add_message_struct({"type": "error", "text": f"Upload failed: {e}", "name": "", "time": ""})
+    finally:
+        with state_lock:
+            state["upload_progress"] = -1
+            state["upload_filename"] = ""
+        render_screen()
+        add_message_struct({"type": "system", "text": f"📤 File '{os.path.basename(path)}' sent to channel.", "name": "", "time": ""})
+
+# ── Interactive Delete ─────────────────────────────────────────────────────────
 
 def enter_selection_mode(client: Client):
     with state_lock:
         msgs = list(state["raw_messages"])
         if not msgs:
-            state["raw_messages"].append({"type": "error", "text": "No trace variables present in active console logging canvas to isolate for deletion.", "name": "", "time": ""})
+            state["raw_messages"].append({"type": "error", "text": "No messages to delete.", "name": "", "time": ""})
             rebuild_all_messages()
             render_screen()
             return
-        state["selection_mode"] = True
-        state["selected_index"] = len(msgs) - 1
+        state["selection_mode"]  = True
+        state["selected_index"]  = len(msgs) - 1
 
     render_screen()
-    import termios
-    import tty
+    import termios, tty
     fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+    old = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
         while True:
@@ -502,129 +724,113 @@ def enter_selection_mode(client: Client):
                 ch2 = sys.stdin.read(1)
                 if ch2 == '[':
                     ch3 = sys.stdin.read(1)
-                    if ch3 == 'A':  # Arrow Up
+                    if ch3 == 'A':
                         with state_lock:
                             if state["selected_index"] > 0:
                                 state["selected_index"] -= 1
                         render_screen()
-                    elif ch3 == 'B':  # Arrow Down
+                    elif ch3 == 'B':
                         with state_lock:
                             if state["selected_index"] < len(state["raw_messages"]) - 1:
                                 state["selected_index"] += 1
                         render_screen()
-                elif ch2 == '\x1b' or ch2 == '':
+                elif ch2 in ('\x1b', ''):
                     with state_lock: state["selection_mode"] = False
                     break
-            elif ch1 == '\r' or ch1 == '\n':
+            elif ch1 in ('\r', '\n'):
                 with state_lock:
-                    idx = state["selected_index"]
+                    idx  = state["selected_index"]
                     msgs = list(state["raw_messages"])
                     state["selection_mode"] = False
-                
-                if idx >= 0 and idx < len(msgs):
-                    target_msg = msgs[idx]
-                    if target_msg.get("type", "message") == "message":
+                if 0 <= idx < len(msgs):
+                    target = msgs[idx]
+                    if target.get("type", "message") == "message":
                         client.send({
-                            "type": "delete_message",
-                            "text": target_msg.get("text"),
-                            "sender_name": target_msg.get("name"),
-                            "msg_time": target_msg.get("time")
+                            "type":        "delete_message",
+                            "text":        target.get("text"),
+                            "sender_name": target.get("name"),
+                            "msg_time":    target.get("time")
                         })
-                        
                         with state_lock:
                             if state["room_owner"] != state["name"]:
                                 state["raw_messages"].pop(idx)
                                 rebuild_all_messages()
-                                state["raw_messages"].append({"type": "system", "text": "Target entry dropped from your local console instance view.", "name": "", "time": ""})
+                                state["raw_messages"].append({"type": "system", "text": "Message removed from local view.", "name": "", "time": ""})
                                 rebuild_all_messages()
                     else:
                         with state_lock:
-                            state["raw_messages"].append({"type": "error", "text": "System metrics logs cannot be targeted for remote workspace removal.", "name": "", "time": ""})
+                            state["raw_messages"].append({"type": "error", "text": "System messages cannot be deleted.", "name": "", "time": ""})
                             rebuild_all_messages()
                 break
-            elif ch1 == '\x03':  
+            elif ch1 == '\x03':
                 with state_lock: state["selection_mode"] = False
                 break
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
     render_screen()
 
-# ── Interactive Emoji Menu Overlay Picker Layout Engine ──────────────────────────
+# ── Emoji Picker ───────────────────────────────────────────────────────────────
 
 def enter_emoji_mode(client: Client):
     with state_lock:
         state["emoji_mode"] = True
     render_screen()
-    
-    import termios
-    import tty
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-    
-    chosen_emoji = None
-    input_buffer = ""
-    
+
+    import termios, tty, select
+    fd  = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    chosen = None
+    buf    = ""
+
     try:
         tty.setraw(fd)
         while True:
             ch = sys.stdin.read(1)
-            
-            if ch == '\x1b':  
-                break
-            elif ch == '\x03':  
+            if ch == '\x1b' or ch == '\x03':
                 break
             elif ch in "0123456789":
-                input_buffer += ch
-                val = int(input_buffer)
-                
+                buf += ch
+                val = int(buf)
                 if val == 10:
-                    chosen_emoji = EMOJI_LIST[9]
-                    break
+                    chosen = EMOJI_LIST[9]; break
                 elif 1 <= val <= 9:
-                    import select
                     r, _, _ = select.select([sys.stdin], [], [], 0.3)
                     if r:
-                        next_ch = sys.stdin.read(1)
-                        if val == 1 and next_ch == '0':
-                            chosen_emoji = EMOJI_LIST[9]
-                            break
+                        nxt = sys.stdin.read(1)
+                        if val == 1 and nxt == '0':
+                            chosen = EMOJI_LIST[9]; break
                         else:
-                            chosen_emoji = EMOJI_LIST[val - 1]
-                            if next_ch in "123456789":
-                                val2 = int(next_ch)
-                                chosen_emoji = EMOJI_LIST[val2 - 1]
+                            chosen = EMOJI_LIST[val - 1]
+                            if nxt in "123456789":
+                                chosen = EMOJI_LIST[int(nxt) - 1]
                             break
                     else:
-                        chosen_emoji = EMOJI_LIST[val - 1]
-                        break
+                        chosen = EMOJI_LIST[val - 1]; break
                 elif val == 0:
                     break
             else:
                 break
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
     with state_lock:
         state["emoji_mode"] = False
     render_screen()
-    
-    if chosen_emoji:
+
+    if chosen:
         with state_lock:
             in_room = state["room"]
         if not in_room:
-            add_message_struct({"type": "error", "text": "No target channel selected. Connect via invitation tracking code token or use /create", "name": "", "time": ""})
+            add_message_struct({"type": "error", "text": "No channel selected. Use /create or /join first.", "name": "", "time": ""})
         else:
-            client.send({"type": "message", "text": chosen_emoji})
+            client.send({"type": "message", "text": chosen})
 
 # ── Input Loop ─────────────────────────────────────────────────────────────────
 
 def input_loop(client: Client):
-    pt_style = PStyle.from_dict({
-        "":       "#ffffff",
-        "prompt": "bold #00aaff",
-    })
-
+    pt_style = PStyle.from_dict({"": "#ffffff", "prompt": "bold #00aaff"})
     kb = KeyBindings()
+
     @kb.add('c-e')
     def _(event):
         event.app.current_buffer.text = "/emoji"
@@ -635,13 +841,11 @@ def input_loop(client: Client):
             with state_lock:
                 sel_mode = state["selection_mode"]
                 emo_mode = state["emoji_mode"]
-                
+
             if sel_mode:
-                enter_selection_mode(client)
-                continue
+                enter_selection_mode(client); continue
             if emo_mode:
-                enter_emoji_mode(client)
-                continue
+                enter_emoji_mode(client);     continue
 
             render_screen()
             try:
@@ -662,92 +866,103 @@ def input_loop(client: Client):
 
                 if cmd == "quit":
                     break
+
                 elif cmd == "help":
                     show_help()
+
                 elif cmd == "create":
                     if not arg:
-                        add_message_struct({"type": "error", "text": "Syntax checking validation error. Correct usage: /create <name>", "name": "", "time": ""})
+                        add_message_struct({"type": "error", "text": "Usage: /create <name>", "name": "", "time": ""})
                     else:
                         client.send({"type": "create_room", "room": arg})
+
                 elif cmd == "invite":
                     client.send({"type": "gen_invite"})
+
                 elif cmd == "join":
                     if not arg:
-                        add_message_struct({"type": "error", "text": "Syntax checking validation error. Correct usage: /join <code>", "name": "", "time": ""})
+                        add_message_struct({"type": "error", "text": "Usage: /join <code>", "name": "", "time": ""})
                     else:
                         client.send({"type": "join_room", "code": arg.upper()})
+
                 elif cmd == "joinroom":
                     if not arg:
-                        add_message_struct({"type": "error", "text": "Syntax checking validation error. Correct usage: /joinroom <name>", "name": "", "time": ""})
+                        add_message_struct({"type": "error", "text": "Usage: /joinroom <name>", "name": "", "time": ""})
                     else:
                         client.send({"type": "join_name", "room": arg})
+
                 elif cmd == "share":
+                    with state_lock:
+                        active_room = state["room"]
+
+                    if not active_room:
+                        add_message_struct({"type": "error", "text": "No channel active. Cannot share a file.", "name": "", "time": ""})
+                        continue
+
+                    # If no path given → open file picker dialog
                     if not arg:
-                        add_message_struct({"type": "error", "text": "Syntax checking validation error. Correct usage: /share <file_path>", "name": "", "time": ""})
-                    elif not os.path.exists(arg):
-                        add_message_struct({"type": "error", "text": f"File tracking lookup failure. Path does not exist: {arg}", "name": "", "time": ""})
-                    else:
-                        with state_lock:
-                            active_room = state["room"]
-                        if not active_room:
-                            add_message_struct({"type": "error", "text": "No channel context active. File share aborted.", "name": "", "time": ""})
-                        else:
-                            def file_upload_worker(path, room_target):
-                                try:
-                                    filename = os.path.basename(path)
-                                    add_message_struct({"type": "system", "text": f"Reading and processing stream payload: {filename}...", "name": "", "time": ""})
-                                    with open(path, "rb") as f:
-                                        encoded_string = base64.b64encode(f.read()).decode("utf-8")
-                                    client.send({
-                                        "type": "file_share",
-                                        "room": room_target,
-                                        "filename": filename,
-                                        "file_data": encoded_string
-                                    })
-                                except Exception as e:
-                                    add_message_struct({"type": "error", "text": f"File IO transmission pipeline failure: {e}", "name": "", "time": ""})
-                                    
-                            threading.Thread(target=file_upload_worker, args=(arg, active_room), daemon=True).start()
+                        add_message_struct({"type": "system", "text": "Opening file picker — select a file to share...", "name": "", "time": ""})
+                        chosen_path = open_file_picker()
+                        if not chosen_path:
+                            add_message_struct({"type": "system", "text": "File picker cancelled. No file selected.", "name": "", "time": ""})
+                            continue
+                        arg = chosen_path
+
+                    if not os.path.exists(arg):
+                        add_message_struct({"type": "error", "text": f"Path not found: {arg}", "name": "", "time": ""})
+                        continue
+
+                    # Run upload in background so UI stays responsive
+                    threading.Thread(
+                        target=do_file_upload,
+                        args=(client, arg, active_room),
+                        daemon=True
+                    ).start()
+
                 elif cmd == "delete":
                     with state_lock: state["selection_mode"] = True
                     continue
+
                 elif cmd == "emoji":
                     with state_lock: state["emoji_mode"] = True
                     continue
+
                 elif cmd == "leave":
                     client.send({"type": "leave_room"})
                     with state_lock:
-                        state["room"]    = None
+                        state["room"]       = None
                         state["room_owner"] = ""
-                        state["members"] = []
+                        state["members"]    = []
                     render_screen()
+
                 elif cmd == "rooms":
                     client.send({"type": "get_rooms"})
+
                 elif cmd == "members":
                     client.send({"type": "get_members"})
+
                 else:
-                    add_message_struct({"type": "error", "text": f"Unparsed workspace console directive target: /{cmd}", "name": "", "time": ""})
+                    add_message_struct({"type": "error", "text": f"Unknown command: /{cmd}", "name": "", "time": ""})
             else:
                 with state_lock:
                     in_room = state["room"]
                 if not in_room:
-                    add_message_struct({"type": "error", "text": "No target channel selected. Connect via invitation tracking code token or use /create", "name": "", "time": ""})
+                    add_message_struct({"type": "error", "text": "No channel selected. Use /create or /join first.", "name": "", "time": ""})
                 else:
                     client.send({"type": "message", "text": user_input})
 
     show_cursor()
     client.close()
-    sys.stdout.write("\033[?1049l") 
+    sys.stdout.write("\033[?1049l")
     sys.stdout.flush()
     print("Session disconnected. Goodbye.")
 
-# ── Boot Screen Setup Layout ───────────────────────────────────────────────────
+# ── Boot Screen ────────────────────────────────────────────────────────────────
 
 def boot_screen():
     sys.stdout.write("\033[H\033[2J")
     sys.stdout.flush()
     rows, cols = term_size()
-    
     pad = " " * max((cols - 55) // 2, 0)
     print("\n" * 2)
     print(pad + BOLD + ansi(38, 5, 33)  + "████████ ██████  ██████  ███    ███ ███████  ██████  " + RESET)
@@ -769,26 +984,25 @@ def main():
         name = input(C_DIM + "  Set Identity Handle ❯ " + RESET).strip()
     name = name[:20]
 
-    host     = input(C_DIM + "  Orchestrator Host URL / IP (Default: 127.0.0.1) ❯ " + RESET).strip() or "127.0.0.1"
-    
+    host = input(C_DIM + "  Orchestrator Host URL / IP (Default: 127.0.0.1) ❯ " + RESET).strip() or "127.0.0.1"
+
     if "tcp://" in host:
         host = host.replace("tcp://", "")
-    
-    if ":" in host and not host.startswith("["): 
+
+    if ":" in host and not host.startswith("["):
         parts = host.split(":")
-        host = parts[0]
-        port = int(parts[1])
+        host  = parts[0]
+        port  = int(parts[1])
     else:
         port_str = input(C_DIM + "  Service Network Port (Default: 5555) ❯ " + RESET).strip()
         port     = int(port_str) if port_str.isdigit() else 5555
 
     state["name"] = name
-
     client = Client(host, port, name)
     try:
         client.connect()
     except Exception as e:
-        print(C_ERROR + f"Socket orchestration routing failure: {e}" + RESET)
+        print(C_ERROR + f"Connection failed: {e}" + RESET)
         sys.exit(1)
 
     sys.stdout.write("\033[?1049h\033[H\033[2J")
